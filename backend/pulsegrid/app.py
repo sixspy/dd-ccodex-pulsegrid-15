@@ -12,9 +12,11 @@ from fastapi.staticfiles import StaticFiles
 from pulsegrid.asdu.type_catalog import TypeCatalog
 from pulsegrid.http.routes_gate import router as gate_router
 from pulsegrid.http.routes_ledger import router as ledger_router
+from pulsegrid.http.routes_reject import router as reject_router
 from pulsegrid.http.routes_stream import router as stream_router
 from pulsegrid.pipeline.dispatch import Dispatcher
 from pulsegrid.pipeline.samples import demo_batches
+from pulsegrid.reject.lane import RejectLaneService
 from pulsegrid.security.hmac_session import HmacSessionIssuer
 from pulsegrid.settings import load_settings
 from pulsegrid.store.sqlite_store import SqliteStore
@@ -31,6 +33,15 @@ def _mount_console(app: FastAPI, root: Path) -> None:
     def home() -> FileResponse:
         return FileResponse(index)
 
+    @app.get("/pg-rej-15")
+    def pg_rej_15_view() -> FileResponse:
+        # PG-REJ-15 现场视图的固定入口；控制台按该视图呈现清零灯与隔离廊判定。
+        return FileResponse(index)
+
+    @app.get("/pg/REJ-15")
+    def pg_rej_15_view_alt() -> FileResponse:
+        return FileResponse(index)
+
     app.mount("/assets", StaticFiles(directory=assets), name="assets")
 
 
@@ -45,19 +56,25 @@ def create_app() -> FastAPI:
     catalog = TypeCatalog.from_rows(store.list_types())
     issuer = HmacSessionIssuer(settings.hmac_secret, settings.token_ttl)
     pipeline = Dispatcher(store, yard, catalog)
+    lane = RejectLaneService(store, yard, catalog)
     if settings.demo and store.count_inbox() == 0:
         for batch in demo_batches():
             pipeline.ingest(badge="grid01", **batch)
-    app = FastAPI(title="脉冲网远动调度台", version="2.0.0")
+    if settings.demo:
+        # 冷启动即复现 PG-REJ-15 串味现场；服务自身幂等，已有场景不会重复播种。
+        lane.arm_scenario(badge="grid01")
+    app = FastAPI(title="脉冲网远动调度台", version="2.1.0")
     app.state.settings = settings
     app.state.store = store
     app.state.yard = yard
     app.state.catalog = catalog
     app.state.issuer = issuer
     app.state.pipeline = pipeline
+    app.state.lane = lane
     app.include_router(gate_router, prefix="/api/gate")
     app.include_router(stream_router, prefix="/api/stream")
     app.include_router(ledger_router, prefix="/api/ledger")
+    app.include_router(reject_router, prefix="/api/ledger")
     _mount_console(app, settings.root)
     return app
 

@@ -4,30 +4,15 @@ from __future__ import annotations
 
 from pulsegrid.asdu.cot_book import cot_fits
 from pulsegrid.asdu.decode import AsduView, decode_asdu
-from pulsegrid.asdu.measurand import ENGINEERING_TYPES
 from pulsegrid.asdu.type_catalog import TypeCatalog
 from pulsegrid.link.apci import parse_apci
 from pulsegrid.link.seq_window import PeerSlot
 from pulsegrid.pipeline.hexbody import FrameSlice, HexSyntax, ca_hint, parse_hex, split_apdu
 from pulsegrid.pipeline.reasons import explain
+from pulsegrid.pipeline.shape import shape_objects
 from pulsegrid.pipeline.verdict import FrameVerdict
 from pulsegrid.store.sqlite_store import SqliteStore
-from pulsegrid.yard.catalog import Point, YardBook, kind_accepts
-
-
-def _blend_limit(point: Point, type_id: int, numeric: float | None, quality: str) -> str:
-    if numeric is None or type_id not in ENGINEERING_TYPES:
-        return quality
-    extra = ""
-    if point.low is not None and numeric < point.low:
-        extra = "越下限"
-    elif point.high is not None and numeric > point.high:
-        extra = "越上限"
-    if not extra:
-        return quality
-    if not quality or quality == "正常":
-        return extra
-    return f"{quality}、{extra}"
+from pulsegrid.yard.catalog import Point, YardBook
 
 
 class Dispatcher:
@@ -223,32 +208,8 @@ class Dispatcher:
         return verdict, view.common_addr
 
     def _shape_objects(self, view: AsduView):
-        shaped: list[dict] = []
-        for obj in view.objects:
-            ok, code, bay = self.yard.allow(view.common_addr, obj.ioa, view.direction)
-            if not ok:
-                return [], (code, "", obj.ioa, bay)
-            point = self.yard.point_at(view.common_addr, obj.ioa)
-            if point is not None and not kind_accepts(point.kind, view.type_id):
-                return [], ("KIND_CLASH", f"{point.name}是{point.kind}", obj.ioa, bay)
-            text = obj.value_text
-            quality = obj.quality
-            if point is not None:
-                text = f"{point.name} {obj.value_text}"
-                if obj.numeric is not None and point.unit and view.type_id in ENGINEERING_TYPES:
-                    text = f"{text} {point.unit}"
-                quality = _blend_limit(point, view.type_id, obj.numeric, quality)
-            shaped.append(
-                {
-                    "ioa": obj.ioa,
-                    "value_text": text,
-                    "quality": quality,
-                    "time_tag": obj.time_tag,
-                    "bay_code": bay,
-                    "raw_hex": obj.raw_hex,
-                }
-            )
-        return shaped, None
+        # 塑形规则抽到 pipeline.shape，供 PG-REJ-15 分列归位复用同一口径。
+        return shape_objects(self.yard, view)
 
     def _bad(self, index, hx, kind, code, detail, common_addr=None, ns=None, nr=None) -> FrameVerdict:
         return FrameVerdict(

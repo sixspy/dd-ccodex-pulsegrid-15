@@ -1,10 +1,13 @@
 const { createApp, ref, computed, onMounted, onBeforeUnmount } = Vue;
 
 const SAMPLE = "68 0E 00 00 00 00 01 01 03 00 0B 00 F3 03 00 01";
+const VIEW_ID = "PG-REJ-15";
+const CRITERION_LABEL = "口径甲 · 严格分列（选定不变）";
 
 function readDetail(payload) {
   if (!payload) return "请求失败";
   if (typeof payload.detail === "string") return payload.detail;
+  if (payload.error) return payload.error;
   return "请求格式不对";
 }
 
@@ -27,7 +30,12 @@ createApp({
     const clock = ref("");
     const error = ref("");
     const busy = ref(false);
+    // PG-REJ-15 清零灯状态（完全由后端两册数据派生，前端不自己判绿）
+    const lamp = ref(null);
+    const lampMsg = ref(null);
+    const lampBusy = ref(false);
     let timer = 0;
+    let lampTimer = 0;
 
     const signedIn = computed(() => Boolean(token.value && me.value));
     const selectedBay = computed(() => {
@@ -49,6 +57,20 @@ createApp({
       if (!found) return "未选间隔时，启动帧记到链路广播";
       return `当前公共地址 ${found.station.common_addr} · ${found.station.link_phase}`;
     });
+    const lampCounts = computed(() => (lamp.value && lamp.value.counts) || {
+      quarantine_active: 0, mixed: 0, reject: 0, unknown: 0, telemetry_total: 0,
+    });
+    const lampText = computed(() => {
+      const state = lamp.value && lamp.value.lamp;
+      const map = {
+        blocked: "熄灭 · 串味阻断，禁止点亮",
+        review: "熄灭 · 归属待核",
+        ready: "熄灭 · 仅剩正当拒收",
+        clear: "点亮 · 已清零",
+      };
+      return map[state] || "等待检查";
+    });
+    const lampBusyBtn = computed(() => lampBusy.value || busy.value);
 
     function tick() {
       const now = new Date();
@@ -69,23 +91,40 @@ createApp({
         logout();
         throw new Error(readDetail(payload));
       }
-      if (!response.ok) throw new Error(readDetail(payload));
+      if (!response.ok) {
+        const err = new Error(readDetail(payload));
+        err.payload = payload;
+        throw err;
+      }
       return payload;
     }
 
     async function refresh() {
-      const [yard, box, tel, quar, board] = await Promise.all([
+      const [yard, box, tel, rv, board] = await Promise.all([
         api("/api/stream/yard"),
         api("/api/stream/inbox"),
         api("/api/ledger/telemetry"),
-        api("/api/ledger/quarantine"),
+        api("/api/ledger/reject-view"),
         api("/api/ledger/link-board"),
       ]);
       stations.value = yard.stations || [];
       inbox.value = box.rows || [];
       telemetry.value = tel.rows || [];
-      quarantine.value = quar.rows || [];
+      quarantine.value = rv.rows || [];
+      lamp.value = rv.status || null;
       links.value = board.rows || [];
+    }
+
+    async function loadLamp(silent) {
+      if (!token.value) return;
+      try {
+        const rv = await api("/api/ledger/reject-view");
+        lamp.value = rv.status || null;
+        if (Array.isArray(rv.rows)) quarantine.value = rv.rows;
+        if (!silent && lamp.value) lampMsg.value = { type: lamp.value.green ? "ok" : "err", text: lamp.value.lamp_label };
+      } catch (err) {
+        if (!silent) lampMsg.value = { type: "err", text: err.message || "清零检查失败" };
+      }
     }
 
     async function enter() {
@@ -110,6 +149,8 @@ createApp({
     function logout() {
       token.value = "";
       me.value = null;
+      lamp.value = null;
+      lampMsg.value = null;
       sessionStorage.removeItem("pulsegrid.token");
     }
 
@@ -180,9 +221,86 @@ createApp({
       }];
     }
 
+    // ---- PG-REJ-15 清零灯动作 ----
+    async function checkLamp() {
+      lampBusy.value = true;
+      lampMsg.value = null;
+      try {
+        const status = await api("/api/ledger/clear-check", { method: "POST", body: "{}" });
+        lamp.value = status;
+        lampMsg.value = { type: status.green ? "ok" : "err", text: status.lamp_label };
+      } catch (err) {
+        lampMsg.value = { type: "err", text: err.message || "清零检查失败" };
+      } finally {
+        lampBusy.value = false;
+      }
+    }
+
+    async function clearLane() {
+      lampBusy.value = true;
+      lampMsg.value = null;
+      try {
+        const result = await api("/api/ledger/reject/clear", { method: "POST", body: "{}" });
+        if (result.status) lamp.value = result.status;
+        lampMsg.value = {
+          type: "ok",
+          text: `安全清廊完成：删除正当拒收 ${result.cleared} 条；串味行此前已被分列，遥测册未被删除或改写`,
+        };
+        await refresh();
+      } catch (err) {
+        if (err.payload && err.payload.status) lamp.value = err.payload.status;
+        lampMsg.value = { type: "err", text: err.message || "一键清廊被安全闸门拒绝" };
+      } finally {
+        lampBusy.value = false;
+      }
+    }
+
+    async function restoreMixed() {
+      lampBusy.value = true;
+      lampMsg.value = null;
+      try {
+        const result = await api("/api/ledger/reject/restore", {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+        if (result.status) lamp.value = result.status;
+        lampMsg.value = {
+          type: "ok",
+          text: `分列归位完成：${result.restored_rows} 条串味正式行复核后回到遥测册（${result.telemetry_rows_added} 条遥测），隔离廊对应占位已移除，未标“已清理”`,
+        };
+        await refresh();
+      } catch (err) {
+        if (err.payload && err.payload.status) lamp.value = err.payload.status;
+        lampMsg.value = { type: "err", text: err.message || "串味分列归位失败" };
+      } finally {
+        lampBusy.value = false;
+      }
+    }
+
+    async function resetScene() {
+      lampBusy.value = true;
+      lampMsg.value = null;
+      try {
+        const result = await api("/api/ledger/reject/seed-pg15", {
+          method: "POST",
+          body: JSON.stringify({ reset: true }),
+        });
+        if (result.view && result.view.status) lamp.value = result.view.status;
+        await refresh();
+        lampMsg.value = { type: "ok", text: "PG-REJ-15 现场已重置：3 条串味正式遥测行混入隔离廊 + 3 条正当拒收" };
+      } catch (err) {
+        lampMsg.value = { type: "err", text: err.message || "PG-REJ-15 现场重置失败" };
+      } finally {
+        lampBusy.value = false;
+      }
+    }
+
     onMounted(async () => {
       tick();
       timer = setInterval(tick, 1000);
+      lampTimer = setInterval(() => {
+        if (signedIn.value && !document.hidden && !lampBusy.value) loadLamp(true);
+      }, 2500);
       if (!token.value) return;
       try {
         me.value = await api("/api/gate/me");
@@ -191,24 +309,31 @@ createApp({
         error.value = err.message || "";
       }
     });
-    onBeforeUnmount(() => clearInterval(timer));
+    onBeforeUnmount(() => {
+      clearInterval(timer);
+      clearInterval(lampTimer);
+    });
 
     return {
+      VIEW_ID, CRITERION_LABEL,
       badge, pin, me, stations, inbox, telemetry, quarantine, links, frames,
-      batchNo, hexBody, note, selected, clock, error, busy, signedIn,
-      visibleTelemetry, visibleQuarantine, linkHint, selectedBay,
+      batchNo, hexBody, note, selected, clock, error, busy,
+      lamp, lampMsg, lampBusy, lampCounts, lampText, lampBusyBtn,
+      signedIn, visibleTelemetry, visibleQuarantine, linkHint, selectedBay,
       enter, logout, chooseBay, fillSample, preview, ingest, showRow,
+      checkLamp, clearLane, restoreMixed, resetScene, loadLamp,
     };
   },
   template: `
     <div v-if="!signedIn" class="login-layer">
       <form class="login-card" @submit.prevent="enter">
         <h1>脉冲网远动调度台</h1>
-        <p>IEC 60870-5-104 · 工牌进入当班</p>
+        <p>IEC 60870-5-104 · 工牌进入当班 · 现场视图 {{ VIEW_ID }}</p>
         <label>工牌<input v-model="badge" autocomplete="username"/></label>
         <label>口令<input v-model="pin" type="password" autocomplete="current-password"/></label>
         <button class="primary" :disabled="busy">进入调度台</button>
         <div class="error">{{ error }}</div>
+        <p class="muted login-hint">演练工牌 grid01 / grid01</p>
       </form>
     </div>
     <div v-else class="console">
@@ -218,12 +343,43 @@ createApp({
           <span>{{ me.display }} · {{ me.shift_name }} · {{ me.bay_scope }} · {{ clock }}</span>
         </div>
         <div class="pills">
+          <span class="pill pill-view">现场视图 {{ VIEW_ID }}</span>
           <span class="pill">遥测 {{ telemetry.length }}</span>
           <span class="pill">隔离 {{ quarantine.length }}</span>
           <span class="pill">链路 {{ links.length }}</span>
         </div>
         <button @click="logout">交班</button>
       </header>
+
+      <section class="lampbar" :class="'lampbar-' + (lamp ? lamp.lamp : 'none')">
+        <div class="lamp-state">
+          <span class="lamp-dot" :class="lamp ? ('dot-' + lamp.lamp) : 'dot-off'"></span>
+          <div class="lamp-state-text">
+            <div class="lamp-title">
+              清零指示灯
+              <span class="lamp-name" :class="lamp && lamp.green ? 'is-green' : 'is-off'">{{ lampText }}</span>
+              <span v-if="lamp && lamp.blocked" class="alarm-chip">串味告警 · 禁亮</span>
+            </div>
+            <div class="lamp-label">{{ lamp ? lamp.lamp_label : '登录后核对 PG-REJ-15 清零灯与两册基线' }}</div>
+          </div>
+        </div>
+        <div class="lamp-meta">
+          <span class="tag tag-mixed">串味正式行 {{ lampCounts.mixed }}</span>
+          <span class="tag tag-rej">正当拒收 {{ lampCounts.reject }}</span>
+          <span class="tag tag-unk">待核 {{ lampCounts.unknown }}</span>
+          <span class="tag tag-tel">遥测册 {{ lampCounts.telemetry_total }}</span>
+          <span class="criterion-badge" :title="CRITERION_LABEL">{{ CRITERION_LABEL }}</span>
+          <span class="muted check-id" v-if="lamp">{{ lamp.check_id }} · {{ lamp.checked_at }}</span>
+        </div>
+        <div class="lamp-actions">
+          <button :disabled="lampBusyBtn" @click="checkLamp">触发清零检查</button>
+          <button class="warn" :disabled="lampBusyBtn || !lamp || lampCounts.mixed === 0" @click="restoreMixed">串味分列归位</button>
+          <button class="primary danger-btn" :disabled="lampBusyBtn" @click="clearLane">一键清廊（安全闸门）</button>
+          <button class="ghost" :disabled="lampBusyBtn" @click="resetScene">重置 PG-REJ-15 现场</button>
+        </div>
+        <div class="lamp-msg" :class="lampMsg ? ('msg-' + lampMsg.type) : ''">{{ lampMsg ? lampMsg.text : '每 2.5 秒自动复核；清零灯由两册真实数据派生，无存储绿灯开关。' }}</div>
+      </section>
+
       <aside class="bay">
         <h2>间隔树</h2>
         <div v-for="station in stations" :key="station.code">
@@ -236,7 +392,7 @@ createApp({
       </aside>
       <section class="center">
         <div class="pane">
-          <h2>字节入流</h2>
+          <h2>帧入册台 · 字节入流</h2>
           <div class="form">
             <div class="rowline">
               <input class="grow" v-model="batchNo" placeholder="批次号"/>
@@ -272,7 +428,7 @@ createApp({
       </section>
       <section class="dock">
         <div class="dock-col">
-          <h2>遥测册</h2>
+          <h2>遥测册（正式台账）</h2>
           <table>
             <thead><tr><th>间隔</th><th>点号</th><th>值</th><th>品质</th><th>原因</th></tr></thead>
             <tbody>
@@ -287,19 +443,24 @@ createApp({
           </table>
           <div v-if="!visibleTelemetry.length" class="empty">这一侧还没有入册值。</div>
         </div>
-        <div class="dock-col">
-          <h2>隔离廊</h2>
+        <div class="dock-col lane-col">
+          <h2>隔离廊 · 混读判定</h2>
           <table>
-            <thead><tr><th>批次</th><th>原因</th><th>说明</th></tr></thead>
+            <thead><tr><th>批次</th><th>分列判定</th><th>原因</th><th>说明</th></tr></thead>
             <tbody>
-              <tr v-for="row in visibleQuarantine" :key="row.id" @click="showRow(row)">
+              <tr v-for="row in visibleQuarantine" :key="row.id" :class="{'row-mixed': row.mixed}" @click="showRow(row)" :title="row.classify_note || ''">
                 <td>{{ row.batch_no }}</td>
+                <td>
+                  <span v-if="row.mixed" class="tag tag-mixed">串味正式行</span>
+                  <span v-else-if="row.lane_kind === 'unknown'" class="tag tag-unk">待核</span>
+                  <span v-else class="tag tag-rej">正当拒收</span>
+                </td>
                 <td class="bad">{{ row.reason_code }}</td>
                 <td>{{ row.reason_text }}</td>
               </tr>
             </tbody>
           </table>
-          <div v-if="!visibleQuarantine.length" class="empty">隔离廊是空的。</div>
+          <div v-if="!visibleQuarantine.length" class="empty">隔离廊是空的，清零灯已点亮。</div>
         </div>
         <div class="dock-col">
           <h2>链路窗</h2>
